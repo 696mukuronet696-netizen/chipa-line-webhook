@@ -36,6 +36,11 @@ const crypto = require('crypto');
 
 const CHANNEL_SECRET = process.env.LINE_CHANNEL_SECRET || '';
 const ACCESS_TOKEN = process.env.LINE_CHANNEL_ACCESS_TOKEN || '';
+// Admin key for the /push-image route (set in the Render environment
+// on 2026-12-02 so the main chat can ask the bot to push one image to
+// one user with the bot's own token; the token itself never leaves
+// this service).
+const PUSH_KEY = process.env.PUSH_ADMIN_KEY || '';
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 const PORT = Number(process.env.PORT || 3000);
 const DRY_RUN = process.env.DRY_RUN === '1';
@@ -238,6 +243,38 @@ function reply(replyToken, text) {
   });
 }
 
+// Send a Push API message set to one user. Returns a Promise for the
+// LINE HTTP status code. Used only by the /push-image admin route.
+function pushMessages(to, messages) {
+  if (DRY_RUN) {
+    console.log('[DRY_RUN] push:', JSON.stringify({ to, messages }));
+    return Promise.resolve(200);
+  }
+  const payload = JSON.stringify({ to, messages });
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        hostname: 'api.line.me',
+        path: '/v2/bot/message/push',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ACCESS_TOKEN}`,
+          'Content-Length': Buffer.byteLength(payload),
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve(res.statusCode));
+      }
+    );
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+}
+
 // Fetch a group member's display name (for the group naming rules).
 // Returns '' on any failure; callers treat that as an ordinary member.
 function fetchGroupMemberName(groupId, userId) {
@@ -316,8 +353,10 @@ function fetchUserProfileName(userId) {
 }
 
 // Gemini models to try, in order. The first one that answers wins.
-// (gemini-2.0-flash returned 404 for this API key on 2026-11-23, so the
-// bot walks the list instead of depending on a single model name.)
+// (On 2026-11-23 the Render logs showed gemini-2.5-flash and
+// gemini-2.0-flash both returned 404 "no longer available" and the
+// error body named models/gemini-3.8-flash as the replacement, so the
+// bot now leads with gemini-3.8-flash.)
 const GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-flash-latest'];
 
 // One Gemini call against one model. Returns the reply text or null.
@@ -482,6 +521,58 @@ const server = http.createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/') {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.end('ok');
+    return;
+  }
+  // Admin route: push one image (plus an optional short text) to one
+  // user, using this service's own channel access token. Guarded by
+  // the PUSH_ADMIN_KEY environment variable; disabled when unset.
+  if (req.method === 'POST' && req.url === '/push-image') {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', async () => {
+      const given = Buffer.from(req.headers['x-push-key'] || '');
+      const expected = Buffer.from(PUSH_KEY);
+      if (
+        !PUSH_KEY ||
+        given.length !== expected.length ||
+        !crypto.timingSafeEqual(given, expected)
+      ) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'forbidden' }));
+        return;
+      }
+      let body;
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid json' }));
+        return;
+      }
+      if (!body.to || !body.originalContentUrl) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'to and originalContentUrl are required' }));
+        return;
+      }
+      const messages = [
+        {
+          type: 'image',
+          originalContentUrl: body.originalContentUrl,
+          previewImageUrl: body.previewImageUrl || body.originalContentUrl,
+        },
+      ];
+      if (body.text) {
+        messages.push({ type: 'text', text: String(body.text).slice(0, 4500) });
+      }
+      try {
+        const status = await pushMessages(body.to, messages);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ lineStatus: status }));
+      } catch (e) {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: e.message }));
+      }
+    });
     return;
   }
   if (req.method !== 'POST' || req.url !== '/webhook') {
