@@ -575,6 +575,110 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
+  // Admin routes added 2026-12-08 (same PUSH_ADMIN_KEY guard as
+  // /push-image): /push-text sends one text message to one user or
+  // group with the bot's own token (used to forward the daily brand
+  // report to the へいさんグル group while the Web chat is down);
+  // /group-summary resolves a groupId to its group name (to identify
+  // the right group from the service logs); /quota returns the
+  // monthly push quota and consumption.
+  const adminGuard = () => {
+    const given = Buffer.from(req.headers['x-push-key'] || '');
+    const expected = Buffer.from(PUSH_KEY);
+    return (
+      PUSH_KEY &&
+      given.length === expected.length &&
+      crypto.timingSafeEqual(given, expected)
+    );
+  };
+  const lineGet = (path) =>
+    new Promise((resolve, reject) => {
+      const r = https.request(
+        {
+          hostname: 'api.line.me',
+          path,
+          method: 'GET',
+          headers: { Authorization: `Bearer ${ACCESS_TOKEN}` },
+        },
+        (res2) => {
+          const cs = [];
+          res2.on('data', (c) => cs.push(c));
+          res2.on('end', () =>
+            resolve({ status: res2.statusCode, body: Buffer.concat(cs).toString('utf8') })
+          );
+        }
+      );
+      r.on('error', reject);
+      r.end();
+    });
+  const readJsonBody = () =>
+    new Promise((resolve) => {
+      const cs = [];
+      req.on('data', (c) => cs.push(c));
+      req.on('end', () => {
+        try {
+          resolve(JSON.parse(Buffer.concat(cs).toString('utf8')));
+        } catch (e) {
+          resolve(null);
+        }
+      });
+    });
+  if (
+    req.method === 'POST' &&
+    (req.url === '/push-text' || req.url === '/group-summary' || req.url === '/quota')
+  ) {
+    (async () => {
+      if (!adminGuard()) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'forbidden' }));
+        return;
+      }
+      const body = (await readJsonBody()) || {};
+      try {
+        if (req.url === '/push-text') {
+          if (!body.to || !body.text) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'to and text are required' }));
+            return;
+          }
+          const status = await pushMessages(body.to, [
+            { type: 'text', text: String(body.text).slice(0, 4500) },
+          ]);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ lineStatus: status }));
+          return;
+        }
+        if (req.url === '/group-summary') {
+          if (!body.groupId) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'groupId is required' }));
+            return;
+          }
+          const r = await lineGet(
+            `/v2/bot/group/${encodeURIComponent(body.groupId)}/summary`
+          );
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ lineStatus: r.status, summary: r.body }));
+          return;
+        }
+        const q = await lineGet('/v2/bot/message/quota');
+        const c = await lineGet('/v2/bot/message/quota/consumption');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            quotaStatus: q.status,
+            quota: q.body,
+            consumptionStatus: c.status,
+            consumption: c.body,
+          })
+        );
+      } catch (e) {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: e.message }));
+      }
+    })();
+    return;
+  }
   if (req.method !== 'POST' || req.url !== '/webhook') {
     res.writeHead(404);
     res.end();
